@@ -1,0 +1,152 @@
+use std::bench::{Bencher, black_box};
+
+use diff::{Algorithm, Diff, InternedInput};
+
+fn generate_source_pair(num_lines: usize) -> (String, String) {
+    let mut before = String::with_capacity(num_lines * 36);
+    let mut after = String::with_capacity(num_lines * 36);
+
+    let mut line_no = 0;
+    let mut fn_id = 0;
+    while line_no < num_lines {
+        let header = format!("pub fn process_record_{}(input: &Record, flags: u32) -> usize {{\n", fn_id);
+        let body1 = format!("    let mut total = input.base_value + {};\n", fn_id);
+        let body2 = "    if (flags & 1) != 0 {\n";
+        let body3 = format!("        total += compute_weight_{}(input);\n", fn_id % 17);
+        let body4 = "    }\n";
+        let body5 = "    total\n";
+        let close = "}\n\n";
+
+        before.push_str(header.as_str());
+        before.push_str(body1.as_str());
+        before.push_str(body2);
+        before.push_str(body3.as_str());
+        before.push_str(body4);
+        before.push_str(body5);
+        before.push_str(close);
+
+        // Apply realistic edits (~5-8% of functions modified, inserted, or deleted).
+        let mode = fn_id % 20;
+        if mode == 3 {
+            // Delete this function in `after`.
+        } else if mode == 7 {
+            // Modify body lines inside this function.
+            after.push_str(header.as_str());
+            after.push_str(format!("    let mut total = input.base_value + {} + 1;\n", fn_id).as_str());
+            after.push_str(body2);
+            after.push_str(body3.as_str());
+            after.push_str("        total ^= flags as usize;\n");
+            after.push_str(body4);
+            after.push_str(body5);
+            after.push_str(close);
+        } else if mode == 13 {
+            // Keep original and insert a new helper function right after it.
+            after.push_str(header.as_str());
+            after.push_str(body1.as_str());
+            after.push_str(body2);
+            after.push_str(body3.as_str());
+            after.push_str(body4);
+            after.push_str(body5);
+            after.push_str(close);
+
+            after.push_str(format!("fn helper_extra_{}(x: usize) -> usize {{\n", fn_id).as_str());
+            after.push_str("    if x > 0 {\n");
+            after.push_str("        x - 1\n");
+            after.push_str("    } else {\n");
+            after.push_str("        0\n");
+            after.push_str("    }\n");
+            after.push_str("}\n\n");
+        } else {
+            after.push_str(header.as_str());
+            after.push_str(body1.as_str());
+            after.push_str(body2);
+            after.push_str(body3.as_str());
+            after.push_str(body4);
+            after.push_str(body5);
+            after.push_str(close);
+        }
+
+        line_no += 8;
+        fn_id += 1;
+    }
+
+    (before, after)
+}
+
+#[bench]
+fn histogram_lines_1k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(1_000);
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::diff_lines_with(
+            Algorithm::Histogram,
+            black_box(before.as_str()),
+            black_box(after.as_str()),
+        );
+        black_box(d.count_additions() + d.count_removals())
+    });
+}
+
+#[bench]
+fn myers_lines_1k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(1_000);
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::diff_lines_with(
+            Algorithm::Myers,
+            black_box(before.as_str()),
+            black_box(after.as_str()),
+        );
+        black_box(d.count_additions() + d.count_removals())
+    });
+}
+
+#[bench]
+fn histogram_lines_10k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(10_000);
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::diff_lines_with(
+            Algorithm::Histogram,
+            black_box(before.as_str()),
+            black_box(after.as_str()),
+        );
+        black_box(d.count_additions() + d.count_removals())
+    });
+}
+
+#[bench]
+fn myers_lines_10k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(10_000);
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::diff_lines_with(
+            Algorithm::Myers,
+            black_box(before.as_str()),
+            black_box(after.as_str()),
+        );
+        black_box(d.count_additions() + d.count_removals())
+    });
+}
+
+#[bench]
+fn histogram_preinterned_10k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(10_000);
+    let input = InternedInput::from_lines(before.as_str(), after.as_str());
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::compute(Algorithm::Histogram, black_box(&input));
+        black_box(d.count_additions() + d.count_removals())
+    });
+}
+
+#[bench]
+fn myers_preinterned_10k(b: &mut Bencher) {
+    let (before, after) = generate_source_pair(10_000);
+    let input = InternedInput::from_lines(before.as_str(), after.as_str());
+    b.set_bytes((before.len() + after.len()) as u64);
+    b.iter(|| {
+        let d = Diff::compute(Algorithm::Myers, black_box(&input));
+        black_box(d.count_additions() + d.count_removals())
+    });
+}

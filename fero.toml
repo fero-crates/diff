@@ -1,0 +1,11 @@
+[package]
+name = "diff"
+version = "0.1.0"
+description = "Fast, zero-dependency text and slice diff library implementing Histogram and linear-space Myers algorithms"
+license = "MIT"
+repository = "https://github.com/fero-crates/diff"
+authors = ["Fero Contributors"]
+categories = ["algorithms", "text-processing"]
+keywords = ["diff", "histogram", "myers", "patch", "unified-diff"]
+
+[dependencies]

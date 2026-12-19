@@ -1,0 +1,272 @@
+//! Linear-space divide-and-conquer Myers diff algorithm (`O((N+M)D)` time,
+//! `O(N+M)` space).
+
+/// Reusable scratch buffers for linear-space Myers diffing.
+pub(crate) struct MyersScratch {
+    vf: Vec<isize>,
+    vb: Vec<isize>,
+}
+
+impl MyersScratch {
+    pub(crate) fn new() -> MyersScratch {
+        MyersScratch {
+            vf: Vec::new(),
+            vb: Vec::new(),
+        }
+    }
+
+    fn ensure_len(&mut self, needed: usize) {
+        if self.vf.len() < needed {
+            let extra = needed - self.vf.len();
+            self.vf.reserve(extra);
+            let mut i = 0;
+            while i < extra {
+                self.vf.push(0);
+                i += 1;
+            }
+        }
+        if self.vb.len() < needed {
+            let extra = needed - self.vb.len();
+            self.vb.reserve(extra);
+            let mut i = 0;
+            while i < extra {
+                self.vb.push(0);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Finds a middle snake `(x0, y0) -> (x1, y1)` for non-empty slices with
+/// `a[0] != b[0]` and `a[a.len() - 1] != b[b.len() - 1]`.
+fn find_middle_snake(
+    a: &[u32],
+    b: &[u32],
+    scratch: &mut MyersScratch,
+) -> (usize, usize, usize, usize) {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+    let max_d = (n + m + 1) / 2;
+
+    let needed = (n + m + 3) as usize;
+    scratch.ensure_len(needed);
+
+    let offset_f = m + 1;
+    let offset_b = n + 1;
+
+    let vf = scratch.vf.as_mut_slice();
+    let vb = scratch.vb.as_mut_slice();
+
+    vf[offset_f as usize] = 0;
+    vb[offset_b as usize] = n;
+
+    let mut fmin: isize = 0;
+    let mut fmax: isize = 0;
+    let mut bmin: isize = 0;
+    let mut bmax: isize = 0;
+
+    let mut d: isize = 1;
+    while d <= max_d {
+        // Forward step at edit distance `d`.
+        if fmin > -m {
+            fmin -= 1;
+            vf[(offset_f + fmin - 1) as usize] = -1;
+        } else {
+            fmin += 1;
+        }
+        if fmax < n {
+            fmax += 1;
+            vf[(offset_f + fmax + 1) as usize] = -1;
+        } else {
+            fmax -= 1;
+        }
+
+        let mut k = fmin;
+        while k <= fmax {
+            let left = vf[(offset_f + k - 1) as usize];
+            let right = vf[(offset_f + k + 1) as usize];
+            let can_right = left >= 0 && left < n;
+            let can_down = right >= 0 && right - k <= m;
+
+            let x0 = if can_right && can_down {
+                if left + 1 >= right { left + 1 } else { right }
+            } else if can_right {
+                left + 1
+            } else if can_down {
+                right
+            } else {
+                vf[(offset_f + k) as usize] = -1;
+                k += 2;
+                continue;
+            };
+
+            let mut x = x0;
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[(offset_f + k) as usize] = x;
+
+            if odd {
+                let c = k - delta;
+                if c >= bmin && c <= bmax {
+                    let bx = vb[(offset_b + c) as usize];
+                    if bx <= n && x >= bx {
+                        return (x0 as usize, (x0 - k) as usize, x as usize, y as usize);
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        // Backward step at edit distance `d`.
+        if bmin > -n {
+            bmin -= 1;
+            vb[(offset_b + bmin - 1) as usize] = n + 1;
+        } else {
+            bmin += 1;
+        }
+        if bmax < m {
+            bmax += 1;
+            vb[(offset_b + bmax + 1) as usize] = n + 1;
+        } else {
+            bmax -= 1;
+        }
+
+        let mut c = bmin;
+        while c <= bmax {
+            let k = c + delta;
+            let from_up = vb[(offset_b + c - 1) as usize];
+            let from_left = vb[(offset_b + c + 1) as usize];
+            let can_left = from_left <= n && from_left > 0;
+            let can_up = from_up <= n && from_up - k >= 0;
+
+            let x1 = if can_left && can_up {
+                if from_left - 1 <= from_up {
+                    from_left - 1
+                } else {
+                    from_up
+                }
+            } else if can_left {
+                from_left - 1
+            } else if can_up {
+                from_up
+            } else {
+                vb[(offset_b + c) as usize] = n + 1;
+                c += 2;
+                continue;
+            };
+
+            let mut x = x1;
+            let mut y = x - k;
+            while x > 0 && y > 0 && a[(x - 1) as usize] == b[(y - 1) as usize] {
+                x -= 1;
+                y -= 1;
+            }
+            vb[(offset_b + c) as usize] = x;
+
+            if !odd && k >= fmin && k <= fmax {
+                let fx = vf[(offset_f + k) as usize];
+                if fx >= 0 && fx >= x {
+                    return (x as usize, y as usize, x1 as usize, (x1 - k) as usize);
+                }
+            }
+            c += 2;
+        }
+
+        d += 1;
+    }
+
+    // Unreachable for valid inputs, but guarantees progress defensively.
+    (0, 0, 0, 0)
+}
+
+/// Runs linear-space Myers diff on `before[a_start..a_end]` vs
+/// `after[b_start..b_end]`, setting `removed` and `added` flags for changed
+/// positions.
+pub(crate) fn diff_range(
+    before: &[u32],
+    after: &[u32],
+    removed: &mut [bool],
+    added: &mut [bool],
+    mut a_start: usize,
+    mut a_end: usize,
+    mut b_start: usize,
+    mut b_end: usize,
+    scratch: &mut MyersScratch,
+) {
+    loop {
+        while a_start < a_end && b_start < b_end && before[a_start] == after[b_start] {
+            a_start += 1;
+            b_start += 1;
+        }
+        while a_start < a_end && b_start < b_end && before[a_end - 1] == after[b_end - 1] {
+            a_end -= 1;
+            b_end -= 1;
+        }
+
+        if a_start == a_end {
+            let mut j = b_start;
+            while j < b_end {
+                added[j] = true;
+                j += 1;
+            }
+            return;
+        }
+        if b_start == b_end {
+            let mut i = a_start;
+            while i < a_end {
+                removed[i] = true;
+                i += 1;
+            }
+            return;
+        }
+
+        let (x0, y0, x1, y1) =
+            find_middle_snake(&before[a_start..a_end], &after[b_start..b_end], scratch);
+        let mid_a0 = a_start + x0;
+        let mid_b0 = b_start + y0;
+        let mid_a1 = a_start + x1;
+        let mid_b1 = b_start + y1;
+
+        let left_size = (mid_a0 - a_start) + (mid_b0 - b_start);
+        let right_size = (a_end - mid_a1) + (b_end - mid_b1);
+
+        if left_size <= right_size {
+            if left_size > 0 {
+                diff_range(
+                    before, after, removed, added, a_start, mid_a0, b_start, mid_b0, scratch,
+                );
+            }
+            a_start = mid_a1;
+            b_start = mid_b1;
+        } else {
+            if right_size > 0 {
+                diff_range(
+                    before, after, removed, added, mid_a1, a_end, mid_b1, b_end, scratch,
+                );
+            }
+            a_end = mid_a0;
+            b_end = mid_b0;
+        }
+    }
+}
+
+/// Runs linear-space Myers diff on the entire sequences `before` and `after`.
+pub(crate) fn diff(before: &[u32], after: &[u32], removed: &mut [bool], added: &mut [bool]) {
+    let mut scratch = MyersScratch::new();
+    diff_range(
+        before,
+        after,
+        removed,
+        added,
+        0,
+        before.len(),
+        0,
+        after.len(),
+        &mut scratch,
+    );
+}

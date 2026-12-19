@@ -1,0 +1,369 @@
+//! Token interning for fast integer-based diffing.
+
+use std::hash::{Hash, Hasher};
+
+const EMPTY_BUCKET: u32 = u32::MAX;
+const FX_K: u64 = 0x517cc1b727220a95;
+
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    #[inline]
+    fn new() -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        let rotated = (self.hash << 5) | (self.hash >> 59);
+        self.hash = (rotated ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        let mut i = 0;
+        while i + 8 <= len {
+            let word = (bytes[i] as u64)
+                | ((bytes[i + 1] as u64) << 8)
+                | ((bytes[i + 2] as u64) << 16)
+                | ((bytes[i + 3] as u64) << 24)
+                | ((bytes[i + 4] as u64) << 32)
+                | ((bytes[i + 5] as u64) << 40)
+                | ((bytes[i + 6] as u64) << 48)
+                | ((bytes[i + 7] as u64) << 56);
+            self.add_to_hash(word);
+            i += 8;
+        }
+        if i + 4 <= len {
+            let word = (bytes[i] as u64)
+                | ((bytes[i + 1] as u64) << 8)
+                | ((bytes[i + 2] as u64) << 16)
+                | ((bytes[i + 3] as u64) << 24);
+            self.add_to_hash(word);
+            i += 4;
+        }
+        if i + 2 <= len {
+            let word = (bytes[i] as u64) | ((bytes[i + 1] as u64) << 8);
+            self.add_to_hash(word);
+            i += 2;
+        }
+        if i < len {
+            self.add_to_hash(bytes[i] as u64);
+        }
+        self.add_to_hash(len as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+#[inline]
+fn hash_token<T: Hash>(token: &T) -> u64 {
+    let mut h = FxHasher::new();
+    token.hash(&mut h);
+    h.finish()
+}
+
+/// Maps arbitrary `Hash + Eq` tokens to dense `u32` token IDs.
+///
+/// Each distinct token is stored only once without requiring `T: Clone`.
+#[derive(Clone, Debug)]
+pub struct Interner<T> {
+    tokens: Vec<T>,
+    hashes: Vec<u64>,
+    buckets: Vec<u32>,
+}
+
+impl<T> Default for Interner<T> {
+    fn default() -> Interner<T> {
+        Interner::new()
+    }
+}
+
+impl<T> Interner<T> {
+    /// Creates an empty interner with no initial allocation.
+    pub fn new() -> Interner<T> {
+        Interner {
+            tokens: Vec::new(),
+            hashes: Vec::new(),
+            buckets: Vec::new(),
+        }
+    }
+
+    /// Creates an empty interner pre-sized for `capacity` distinct tokens.
+    pub fn with_capacity(capacity: usize) -> Interner<T> {
+        if capacity == 0 {
+            return Interner::new();
+        }
+        let mut bucket_cap: usize = 16;
+        let needed = capacity.saturating_mul(4) / 3 + 1;
+        while bucket_cap < needed {
+            bucket_cap <<= 1;
+        }
+        let mut buckets = Vec::with_capacity(bucket_cap);
+        for _ in 0..bucket_cap {
+            buckets.push(EMPTY_BUCKET);
+        }
+        Interner {
+            tokens: Vec::with_capacity(capacity),
+            hashes: Vec::with_capacity(capacity),
+            buckets,
+        }
+    }
+
+    /// Removes all interned tokens while keeping allocated capacity for reuse.
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.hashes.clear();
+        for slot in self.buckets.iter_mut() {
+            *slot = EMPTY_BUCKET;
+        }
+    }
+
+    /// Returns the number of distinct tokens currently interned.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Returns `true` if no tokens have been interned.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Resolves a token ID back to its original token value.
+    #[inline]
+    pub fn get(&self, id: u32) -> &T {
+        &self.tokens[id as usize]
+    }
+
+    /// Returns a slice of all interned tokens indexed by their token ID.
+    #[inline]
+    pub fn tokens(&self) -> &[T] {
+        self.tokens.as_slice()
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.buckets.is_empty() {
+            16
+        } else {
+            self.buckets.len() * 2
+        };
+        let mut new_buckets = Vec::with_capacity(new_cap);
+        for _ in 0..new_cap {
+            new_buckets.push(EMPTY_BUCKET);
+        }
+        let mask = new_cap - 1;
+        let mut id: usize = 0;
+        while id < self.hashes.len() {
+            let mut slot = (self.hashes[id] as usize) & mask;
+            while new_buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = id as u32;
+            id += 1;
+        }
+        self.buckets = new_buckets;
+    }
+}
+
+impl<T: Hash + Eq> Interner<T> {
+    /// Interns `token`, returning its dense `u32` token ID.
+    ///
+    /// If an equal token was already interned, its existing ID is returned.
+    #[inline]
+    pub fn intern(&mut self, token: T) -> u32 {
+        if self.buckets.is_empty() || (self.tokens.len() + 1) * 4 > self.buckets.len() * 3 {
+            self.grow();
+        }
+        let h = hash_token(&token);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let existing = self.buckets[slot];
+            if existing == EMPTY_BUCKET {
+                let id = self.tokens.len() as u32;
+                self.tokens.push(token);
+                self.hashes.push(h);
+                self.buckets[slot] = id;
+                return id;
+            }
+            let idx = existing as usize;
+            if self.hashes[idx] == h && self.tokens[idx] == token {
+                return existing;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// Pair of token sequences interned into dense `u32` IDs for fast diffing.
+///
+/// Interning converts arbitrary `Hash + Eq` tokens (lines, words, bytes, or
+/// custom types) into compact `u32` identifiers so the core diff algorithms
+/// compare 32-bit integers instead of hashing or comparing full strings.
+#[derive(Clone, Debug)]
+pub struct InternedInput<T> {
+    /// Interned token IDs for the `before` sequence.
+    pub before: Vec<u32>,
+    /// Interned token IDs for the `after` sequence.
+    pub after: Vec<u32>,
+    /// Backing interner mapping token IDs back to `T`.
+    pub interner: Interner<T>,
+}
+
+impl<T> Default for InternedInput<T> {
+    fn default() -> InternedInput<T> {
+        InternedInput::empty()
+    }
+}
+
+impl<T> InternedInput<T> {
+    /// Creates an empty [`InternedInput`] with no tokens.
+    pub fn empty() -> InternedInput<T> {
+        InternedInput {
+            before: Vec::new(),
+            after: Vec::new(),
+            interner: Interner::new(),
+        }
+    }
+
+    /// Clears `before`, `after`, and the interner while retaining capacity.
+    pub fn clear(&mut self) {
+        self.before.clear();
+        self.after.clear();
+        self.interner.clear();
+    }
+
+    /// Returns the number of distinct interned tokens across both sequences.
+    #[inline]
+    pub fn num_tokens(&self) -> usize {
+        self.interner.len()
+    }
+
+    /// Resolves a token ID back to its original token.
+    #[inline]
+    pub fn token(&self, id: u32) -> &T {
+        self.interner.get(id)
+    }
+
+    /// Returns the number of tokens in `before`.
+    #[inline]
+    pub fn before_len(&self) -> usize {
+        self.before.len()
+    }
+
+    /// Returns the number of tokens in `after`.
+    #[inline]
+    pub fn after_len(&self) -> usize {
+        self.after.len()
+    }
+}
+
+impl<T: Hash + Eq> InternedInput<T> {
+    /// Interns two token iterators into a new [`InternedInput`].
+    pub fn new<I1: IntoIterator<Item = T>, I2: IntoIterator<Item = T>>(
+        before: I1,
+        after: I2,
+    ) -> InternedInput<T> {
+        let mut input = InternedInput::empty();
+        input.update_before(before);
+        input.update_after(after);
+        input
+    }
+
+    /// Replaces the `before` token sequence, interning tokens into the existing
+    /// interner.
+    pub fn update_before<I: IntoIterator<Item = T>>(&mut self, before: I) {
+        self.before.clear();
+        for tok in before {
+            let id = self.interner.intern(tok);
+            self.before.push(id);
+        }
+    }
+
+    /// Replaces the `after` token sequence, interning tokens into the existing
+    /// interner.
+    pub fn update_after<I: IntoIterator<Item = T>>(&mut self, after: I) {
+        self.after.clear();
+        for tok in after {
+            let id = self.interner.intern(tok);
+            self.after.push(id);
+        }
+    }
+}
+
+impl<'a> InternedInput<&'a str> {
+    /// Interns two texts split into lines via `str::lines`.
+    pub fn from_lines(before: &'a str, after: &'a str) -> InternedInput<&'a str> {
+        let est = (before.len().max(after.len()) / 32).max(16);
+        let mut interner = Interner::with_capacity(est);
+        let mut before_ids = Vec::with_capacity(est);
+        let mut after_ids = Vec::with_capacity(est);
+        for line in before.lines() {
+            before_ids.push(interner.intern(line));
+        }
+        for line in after.lines() {
+            after_ids.push(interner.intern(line));
+        }
+        InternedInput {
+            before: before_ids,
+            after: after_ids,
+            interner,
+        }
+    }
+}
+
+impl<'a, T: Hash + Eq> InternedInput<&'a T> {
+    /// Interns two slices of `Hash + Eq` elements by reference.
+    pub fn from_slices(before: &'a [T], after: &'a [T]) -> InternedInput<&'a T> {
+        let est = before.len().max(after.len());
+        let mut interner = Interner::with_capacity(est);
+        let mut before_ids = Vec::with_capacity(before.len());
+        let mut after_ids = Vec::with_capacity(after.len());
+        for item in before.iter() {
+            before_ids.push(interner.intern(item));
+        }
+        for item in after.iter() {
+            after_ids.push(interner.intern(item));
+        }
+        InternedInput {
+            before: before_ids,
+            after: after_ids,
+            interner,
+        }
+    }
+}

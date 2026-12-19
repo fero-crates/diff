@@ -1,0 +1,579 @@
+use diff::{Algorithm, Diff, DiffOp, Hunk, InternedInput, Range};
+
+fn apply_ops<T: Clone + PartialEq + std::fmt::Debug>(
+    before: &[T],
+    after: &[T],
+    ops: &[DiffOp],
+) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut old_cursor = 0;
+    let mut new_cursor = 0;
+
+    for op in ops.iter() {
+        match op {
+            DiffOp::Equal { old, new } => {
+                assert_eq!(old.start, old_cursor);
+                assert_eq!(new.start, new_cursor);
+                assert_eq!(old.end - old.start, new.end - new.start);
+                let len = old.end - old.start;
+                let mut k = 0;
+                while k < len {
+                    assert_eq!(before[old.start + k], after[new.start + k]);
+                    out.push(before[old.start + k].clone());
+                    k += 1;
+                }
+                old_cursor = old.end;
+                new_cursor = new.end;
+            }
+            DiffOp::Delete { old, new_pos } => {
+                assert_eq!(old.start, old_cursor);
+                assert_eq!(*new_pos, new_cursor);
+                assert!(old.end > old.start);
+                old_cursor = old.end;
+            }
+            DiffOp::Insert { old_pos, new } => {
+                assert_eq!(*old_pos, old_cursor);
+                assert_eq!(new.start, new_cursor);
+                assert!(new.end > new.start);
+                let mut j = new.start;
+                while j < new.end {
+                    out.push(after[j].clone());
+                    j += 1;
+                }
+                new_cursor = new.end;
+            }
+            DiffOp::Replace { old, new } => {
+                assert_eq!(old.start, old_cursor);
+                assert_eq!(new.start, new_cursor);
+                assert!(old.end > old.start);
+                assert!(new.end > new.start);
+                let mut j = new.start;
+                while j < new.end {
+                    out.push(after[j].clone());
+                    j += 1;
+                }
+                old_cursor = old.end;
+                new_cursor = new.end;
+            }
+        }
+    }
+
+    assert_eq!(old_cursor, before.len());
+    assert_eq!(new_cursor, after.len());
+    out
+}
+
+fn verify_diff_invariants<T: Clone + PartialEq + std::fmt::Debug>(
+    before: &[T],
+    after: &[T],
+    d: &Diff,
+) {
+    assert_eq!(d.before_len(), before.len());
+    assert_eq!(d.after_len(), after.len());
+
+    let ops = d.ops();
+    let reconstructed = apply_ops(before, after, ops.as_slice());
+    assert_eq!(reconstructed.as_slice(), after);
+
+    let mut rem_count = 0;
+    let mut i = 0;
+    while i < before.len() {
+        if d.is_removed(i) {
+            rem_count += 1;
+        }
+        i += 1;
+    }
+    let mut add_count = 0;
+    let mut j = 0;
+    while j < after.len() {
+        if d.is_added(j) {
+            add_count += 1;
+        }
+        j += 1;
+    }
+    assert_eq!(d.count_removals(), rem_count);
+    assert_eq!(d.count_additions(), add_count);
+    assert_eq!(d.has_changes(), rem_count > 0 || add_count > 0);
+    assert_eq!(before.len() - rem_count, after.len() - add_count);
+
+    // Hunks must match non-Equal ops in order.
+    let hunks = d.hunks();
+    let mut non_equal = Vec::new();
+    for op in ops.iter() {
+        match op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Delete { old, new_pos } => {
+                non_equal.push(Hunk {
+                    before: old.clone(),
+                    after: *new_pos..*new_pos,
+                });
+            }
+            DiffOp::Insert { old_pos, new } => {
+                non_equal.push(Hunk {
+                    before: *old_pos..*old_pos,
+                    after: new.clone(),
+                });
+            }
+            DiffOp::Replace { old, new } => {
+                non_equal.push(Hunk {
+                    before: old.clone(),
+                    after: new.clone(),
+                });
+            }
+        }
+    }
+    assert_eq!(hunks, non_equal);
+}
+
+fn exact_edit_distance(a: &[u32], b: &[u32]) -> usize {
+    let n = a.len();
+    let m = b.len();
+    let mut prev: Vec<usize> = Vec::with_capacity(m + 1);
+    let mut curr: Vec<usize> = Vec::with_capacity(m + 1);
+    let mut j = 0;
+    while j <= m {
+        prev.push(0);
+        curr.push(0);
+        j += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        curr[0] = 0;
+        let mut k = 0;
+        while k < m {
+            curr[k + 1] = if a[i] == b[k] {
+                prev[k] + 1
+            } else if prev[k + 1] >= curr[k] {
+                prev[k + 1]
+            } else {
+                curr[k]
+            };
+            k += 1;
+        }
+        let mut t = 0;
+        while t <= m {
+            prev[t] = curr[t];
+            t += 1;
+        }
+        i += 1;
+    }
+    let lcs = prev[m];
+    (n - lcs) + (m - lcs)
+}
+
+#[test]
+fn algorithm_default_is_histogram() {
+    assert_eq!(Algorithm::default(), Algorithm::Histogram);
+}
+
+#[test]
+fn empty_inputs() {
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        let d = Diff::diff_lines_with(alg, "", "");
+        assert!(!d.has_changes());
+        assert_eq!(d.count_removals(), 0);
+        assert_eq!(d.count_additions(), 0);
+        assert!(d.hunks().is_empty());
+        assert!(d.ops().is_empty());
+        assert_eq!(d.unified_diff("", "", 3), "");
+
+        let d_ins = Diff::diff_lines_with(alg, "", "alpha\nbeta\n");
+        assert_eq!(d_ins.count_removals(), 0);
+        assert_eq!(d_ins.count_additions(), 2);
+        let h_ins = d_ins.hunks();
+        assert_eq!(h_ins.len(), 1);
+        assert!(h_ins[0].is_pure_insertion());
+        assert!(!h_ins[0].is_pure_removal());
+        assert!(!h_ins[0].is_modification());
+        assert_eq!(h_ins[0].before, Range { start: 0, end: 0 });
+        assert_eq!(h_ins[0].after, 0..2);
+
+        let d_del = Diff::diff_lines_with(alg, "alpha\nbeta\n", "");
+        assert_eq!(d_del.count_removals(), 2);
+        assert_eq!(d_del.count_additions(), 0);
+        let h_del = d_del.hunks();
+        assert_eq!(h_del.len(), 1);
+        assert!(h_del[0].is_pure_removal());
+        assert!(!h_del[0].is_pure_insertion());
+        assert!(!h_del[0].is_modification());
+        assert_eq!(h_del[0].before, 0..2);
+        assert_eq!(h_del[0].after, Range { start: 0, end: 0 });
+    }
+}
+
+#[test]
+fn identical_inputs() {
+    let text = "line 1\nline 2\nline 3\nline 4\n";
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        let d = Diff::diff_lines_with(alg, text, text);
+        assert!(!d.has_changes());
+        assert_eq!(d.count_removals(), 0);
+        assert_eq!(d.count_additions(), 0);
+        assert!(d.hunks().is_empty());
+        assert_eq!(d.ops(), vec![DiffOp::Equal { old: 0..4, new: 0..4 }]);
+        assert_eq!(d.unified_diff(text, text, 3), "");
+    }
+}
+
+#[test]
+fn pure_insert_delete_and_replace() {
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        // Pure insertion in the middle.
+        let before = "a\nb\nc\n";
+        let after = "a\nb\nx\ny\nc\n";
+        let d = Diff::diff_lines_with(alg, before, after);
+        assert_eq!(d.count_removals(), 0);
+        assert_eq!(d.count_additions(), 2);
+        let hunks = d.hunks();
+        assert_eq!(hunks.len(), 1);
+        assert!(hunks[0].is_pure_insertion());
+        assert_eq!(hunks[0].before, Range { start: 2, end: 2 });
+        assert_eq!(hunks[0].after, 2..4);
+        assert_eq!(
+            d.ops(),
+            vec![
+                DiffOp::Equal { old: 0..2, new: 0..2 },
+                DiffOp::Insert {
+                    old_pos: 2,
+                    new: 2..4,
+                },
+                DiffOp::Equal { old: 2..3, new: 4..5 },
+            ]
+        );
+
+        // Pure deletion in the middle.
+        let d2 = Diff::diff_lines_with(alg, after, before);
+        assert_eq!(d2.count_removals(), 2);
+        assert_eq!(d2.count_additions(), 0);
+        let hunks2 = d2.hunks();
+        assert_eq!(hunks2.len(), 1);
+        assert!(hunks2[0].is_pure_removal());
+        assert_eq!(hunks2[0].before, 2..4);
+        assert_eq!(hunks2[0].after, Range { start: 2, end: 2 });
+        assert_eq!(
+            d2.ops(),
+            vec![
+                DiffOp::Equal { old: 0..2, new: 0..2 },
+                DiffOp::Delete {
+                    old: 2..4,
+                    new_pos: 2,
+                },
+                DiffOp::Equal { old: 4..5, new: 2..3 },
+            ]
+        );
+
+        // Pure replace (all lines different).
+        let d3 = Diff::diff_lines_with(alg, "one\ntwo\n", "three\nfour\nfive\n");
+        assert_eq!(d3.count_removals(), 2);
+        assert_eq!(d3.count_additions(), 3);
+        let hunks3 = d3.hunks();
+        assert_eq!(hunks3.len(), 1);
+        assert!(hunks3[0].is_modification());
+        assert_eq!(
+            d3.ops(),
+            vec![DiffOp::Replace { old: 0..2, new: 0..3 }]
+        );
+    }
+}
+
+#[test]
+fn single_line_edits_at_start_middle_end() {
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        let d_start = Diff::diff_lines_with(alg, "a\nb\nc\n", "A\nb\nc\n");
+        assert_eq!(
+            d_start.hunks(),
+            vec![Hunk {
+                before: 0..1,
+                after: 0..1
+            }]
+        );
+
+        let d_mid = Diff::diff_lines_with(alg, "a\nb\nc\n", "a\nB\nc\n");
+        assert_eq!(
+            d_mid.hunks(),
+            vec![Hunk {
+                before: 1..2,
+                after: 1..2
+            }]
+        );
+
+        let d_end = Diff::diff_lines_with(alg, "a\nb\nc\n", "a\nb\nC\n");
+        assert_eq!(
+            d_end.hunks(),
+            vec![Hunk {
+                before: 2..3,
+                after: 2..3
+            }]
+        );
+    }
+}
+
+#[test]
+fn moved_block() {
+    let before = "fn alpha() {\n    work_a();\n}\n\nfn beta() {\n    work_b();\n}\n\nfn gamma() {\n    work_c();\n}\n";
+    let after = "fn beta() {\n    work_b();\n}\n\nfn gamma() {\n    work_c();\n}\n\nfn alpha() {\n    work_a();\n}\n";
+    let b_lines: Vec<&str> = before.lines().collect();
+    let a_lines: Vec<&str> = after.lines().collect();
+
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        let d = Diff::diff_lines_with(alg, before, after);
+        verify_diff_invariants(b_lines.as_slice(), a_lines.as_slice(), &d);
+        // beta and gamma stay matched; alpha is removed from top and inserted at bottom.
+        assert_eq!(d.count_removals(), 4);
+        assert_eq!(d.count_additions(), 4);
+    }
+}
+
+#[test]
+fn histogram_shines_on_repeated_braces_and_blank_lines() {
+    // Classic code-diff case where naive Myers splits across `}` / blank lines,
+    // while Histogram anchors on the unique function header (`fn keep()`).
+    let before = "fn removed_one() {\n    let a = 1;\n}\n\nfn keep() {\n    let stable = 42;\n}\n\nfn removed_two() {\n    let b = 2;\n}\n";
+    let after = "fn added_one() {\n    let x = 10;\n}\n\nfn keep() {\n    let stable = 42;\n}\n\nfn added_two() {\n    let y = 20;\n}\n";
+    let d = Diff::diff_lines(before, after);
+    let b_lines: Vec<&str> = before.lines().collect();
+    let a_lines: Vec<&str> = after.lines().collect();
+    verify_diff_invariants(b_lines.as_slice(), a_lines.as_slice(), &d);
+
+    // `fn keep() {`, `    let stable = 42;`, `}` (lines 4, 5, 6) must remain unchanged!
+    assert!(!d.is_removed(4));
+    assert!(!d.is_removed(5));
+    assert!(!d.is_removed(6));
+    assert!(!d.is_added(4));
+    assert!(!d.is_added(5));
+    assert!(!d.is_added(6));
+}
+
+#[test]
+fn indent_heuristic_aligns_inserted_function_cleanly() {
+    let before = "fn foo() {\n    a();\n}\n\nfn bar() {\n    b();\n}\n";
+    let after = "fn foo() {\n    a();\n}\n\nfn mid() {\n    m();\n}\n\nfn bar() {\n    b();\n}\n";
+    let d = Diff::diff_lines(before, after);
+    let b_lines: Vec<&str> = before.lines().collect();
+    let a_lines: Vec<&str> = after.lines().collect();
+    verify_diff_invariants(b_lines.as_slice(), a_lines.as_slice(), &d);
+
+    let hunks = d.hunks();
+    assert_eq!(hunks.len(), 1);
+    assert!(hunks[0].is_pure_insertion());
+    // Should NOT split `foo()`'s closing brace (index 2); must insert cleanly at line 3 or 4.
+    assert!(
+        hunks[0].after.start == 3 || hunks[0].after.start == 4,
+        "expected clean function-boundary insertion, got {:?}",
+        hunks[0]
+    );
+    assert_eq!(hunks[0].after.end - hunks[0].after.start, 4);
+}
+
+#[test]
+fn indent_heuristic_aligns_if_block_without_blank_lines() {
+    let before = "fn foo() {\n    if a {\n        x();\n    }\n    if c {\n        z();\n    }\n}\n";
+    let after = "fn foo() {\n    if a {\n        x();\n    }\n    if b {\n        y();\n    }\n    if c {\n        z();\n    }\n}\n";
+    let d = Diff::diff_lines(before, after);
+    let hunks = d.hunks();
+    assert_eq!(hunks.len(), 1);
+    assert!(hunks[0].is_pure_insertion());
+    // Must insert `    if b {`, `        y();`, `    }` cleanly at 4..7, not split `}`.
+    assert_eq!(hunks[0].after, 4..7);
+}
+
+#[test]
+fn histogram_falls_back_to_myers_above_occurrence_threshold() {
+    // All common tokens occur > 64 times, forcing Histogram to fall back to Myers.
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut i = 0;
+    while i < 80 {
+        before.push("common");
+        after.push("common");
+        if i == 25 {
+            before.push("only_before");
+        }
+        if i == 55 {
+            after.push("only_after");
+        }
+        i += 1;
+    }
+
+    let d = Diff::diff_slices(Algorithm::Histogram, before.as_slice(), after.as_slice());
+    verify_diff_invariants(before.as_slice(), after.as_slice(), &d);
+    assert_eq!(d.count_removals(), 1);
+    assert_eq!(d.count_additions(), 1);
+}
+
+#[test]
+fn unified_diff_formatting() {
+    let before = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let after = "1\n2\nTHREE\n4\n5\n6\n7\n8\nNINE\n10\n";
+    let d = Diff::diff_lines(before, after);
+
+    // Context 1 keeps the two distant changes in separate @@ hunks.
+    let u1 = d.unified_diff(before, after, 1);
+    let expected_u1 = "@@ -2,3 +2,3 @@\n 2\n-3\n+THREE\n 4\n@@ -8,3 +8,3 @@\n 8\n-9\n+NINE\n 10\n";
+    assert_eq!(u1, expected_u1);
+
+    // Context 3 merges them because gap is 5 <= 2*3 = 6.
+    let u3 = d.unified_diff(before, after, 3);
+    let expected_u3 = "@@ -1,10 +1,10 @@\n 1\n 2\n-3\n+THREE\n 4\n 5\n 6\n 7\n 8\n-9\n+NINE\n 10\n";
+    assert_eq!(u3, expected_u3);
+
+    // Context 0 omits surrounding lines and uses compact single-line ranges (`-3 +3`).
+    let u0 = d.unified_diff(before, after, 0);
+    let expected_u0 = "@@ -3 +3 @@\n-3\n+THREE\n@@ -9 +9 @@\n-9\n+NINE\n";
+    assert_eq!(u0, expected_u0);
+
+    // Pure insertion into empty file.
+    let d_ins = Diff::diff_lines("", "a\nb\n");
+    assert_eq!(d_ins.unified_diff("", "a\nb\n", 3), "@@ -0,0 +1,2 @@\n+a\n+b\n");
+
+    // Pure deletion of single-line file.
+    let d_del = Diff::diff_lines("only\n", "");
+    assert_eq!(d_del.unified_diff("only\n", "", 3), "@@ -1 +0,0 @@\n-only\n");
+}
+
+#[test]
+fn interned_input_reuse_and_custom_tokens() {
+    let mut input: InternedInput<&str> = InternedInput::empty();
+    input.update_before("the quick brown fox".split_whitespace());
+    input.update_after("the fast brown dog".split_whitespace());
+
+    assert_eq!(input.before_len(), 4);
+    assert_eq!(input.after_len(), 4);
+    assert_eq!(input.num_tokens(), 6);
+    assert_eq!(*input.token(input.before[0]), "the");
+
+    let d1 = Diff::compute(Algorithm::Histogram, &input);
+    assert_eq!(d1.count_removals(), 2);
+    assert_eq!(d1.count_additions(), 2);
+
+    input.clear();
+    assert_eq!(input.num_tokens(), 0);
+    assert_eq!(input.before_len(), 0);
+    assert_eq!(input.after_len(), 0);
+
+    input.update_before("a b c".split_whitespace());
+    input.update_after("a b c d".split_whitespace());
+    let d2 = Diff::compute(Algorithm::Myers, &input);
+    assert_eq!(d2.count_removals(), 0);
+    assert_eq!(d2.count_additions(), 1);
+}
+
+#[test]
+fn large_dissimilar_myers_and_histogram_no_oom() {
+    let mut before: Vec<u32> = Vec::with_capacity(600);
+    let mut after: Vec<u32> = Vec::with_capacity(600);
+    let mut i: u32 = 0;
+    while i < 600 {
+        before.push(i * 2);
+        after.push(i * 2 + 1);
+        i += 1;
+    }
+
+    for alg in [Algorithm::Histogram, Algorithm::Myers] {
+        let d = Diff::diff_slices(alg, before.as_slice(), after.as_slice());
+        verify_diff_invariants(before.as_slice(), after.as_slice(), &d);
+        assert_eq!(d.count_removals(), 600);
+        assert_eq!(d.count_additions(), 600);
+    }
+}
+
+#[test]
+fn randomized_property_test_both_algorithms_and_myers_optimality() {
+    let mut rng: u64 = 0x9e3779b97f4a7c15;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    // 1. 250 random cases across varied lengths & alphabet sizes, including
+    //    exact edit-distance optimality check for Myers on small sequences.
+    let mut trial = 0;
+    while trial < 250 {
+        let alphabet: u32 = match trial % 5 {
+            0 => 2,
+            1 => 4,
+            2 => 10,
+            3 => 32,
+            _ => 128,
+        };
+        let n = (next_u64() % 45) as usize;
+        let m = (next_u64() % 45) as usize;
+
+        let mut before: Vec<u32> = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            before.push((next_u64() as u32) % alphabet);
+            i += 1;
+        }
+        let mut after: Vec<u32> = Vec::with_capacity(m);
+        let mut j = 0;
+        while j < m {
+            after.push((next_u64() as u32) % alphabet);
+            j += 1;
+        }
+
+        let input = InternedInput::from_slices(before.as_slice(), after.as_slice());
+
+        let d_hist = Diff::compute(Algorithm::Histogram, &input);
+        verify_diff_invariants(before.as_slice(), after.as_slice(), &d_hist);
+
+        let d_myers = Diff::compute(Algorithm::Myers, &input);
+        verify_diff_invariants(before.as_slice(), after.as_slice(), &d_myers);
+
+        // Verify Myers always finds the exact minimum edit distance!
+        let opt = exact_edit_distance(before.as_slice(), after.as_slice());
+        assert_eq!(
+            d_myers.count_removals() + d_myers.count_additions(),
+            opt,
+            "Myers was not optimal on trial {}: before={:?}, after={:?}",
+            trial,
+            before,
+            after
+        );
+
+        trial += 1;
+    }
+
+    // 2. Randomized text line-diff property tests (exercises indent-heuristic postprocessor too!).
+    let pool = [
+        "",
+        "}",
+        "    }",
+        "fn helper() {",
+        "    let x = 1;",
+        "    let y = 2;",
+        "        nested();",
+        "    return x;",
+    ];
+    let mut t = 0;
+    while t < 80 {
+        let n = (next_u64() % 60) as usize;
+        let m = (next_u64() % 60) as usize;
+        let mut before_str = String::new();
+        let mut i = 0;
+        while i < n {
+            let line = pool[(next_u64() as usize) % pool.len()];
+            before_str.push_str(line);
+            before_str.push('\n');
+            i += 1;
+        }
+        let mut after_str = String::new();
+        let mut j = 0;
+        while j < m {
+            let line = pool[(next_u64() as usize) % pool.len()];
+            after_str.push_str(line);
+            after_str.push('\n');
+            j += 1;
+        }
+
+        let b_lines: Vec<&str> = before_str.lines().collect();
+        let a_lines: Vec<&str> = after_str.lines().collect();
+        for alg in [Algorithm::Histogram, Algorithm::Myers] {
+            let d = Diff::diff_lines_with(alg, before_str.as_str(), after_str.as_str());
+            verify_diff_invariants(b_lines.as_slice(), a_lines.as_slice(), &d);
+        }
+        t += 1;
+    }
+}

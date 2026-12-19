@@ -1,0 +1,312 @@
+//! Histogram diff algorithm (matching git's `xdl_do_histogram_diff` and
+//! `imara-diff`).
+//!
+//! Builds an occurrence-count histogram on the `before` subslice, picks the
+//! lowest-occurrence common token as an LCS anchor (preferring unique/rare
+//! lines such as function headers over frequent lines like `}` or blank lines),
+//! finds the longest matching run around it, and recurses on the left/right
+//! subranges. When all common tokens exceed [`MAX_OCCURRENCES`], falls back
+//! cleanly to linear-space Myers diff.
+
+use crate::myers::{self, MyersScratch};
+
+/// Occurrence threshold matching git's `MAX_CHAIN_LEN` (64).
+/// Tokens occurring more than this many times in a subrange are skipped as
+/// anchors; if no rarer common token exists, linear-space Myers is used.
+const MAX_OCCURRENCES: u32 = 64;
+
+struct HistogramState {
+    head: Vec<u32>,
+    count: Vec<u32>,
+    next: Vec<u32>,
+    base_a: usize,
+    myers: MyersScratch,
+}
+
+impl HistogramState {
+    fn new(num_tokens: usize, range_len: usize, base_a: usize) -> HistogramState {
+        let mut head = Vec::with_capacity(num_tokens);
+        let mut count = Vec::with_capacity(num_tokens);
+        let mut i = 0;
+        while i < num_tokens {
+            head.push(0);
+            count.push(0);
+            i += 1;
+        }
+        let mut next = Vec::with_capacity(range_len);
+        let mut j = 0;
+        while j < range_len {
+            next.push(0);
+            j += 1;
+        }
+        HistogramState {
+            head,
+            count,
+            next,
+            base_a,
+            myers: MyersScratch::new(),
+        }
+    }
+
+    fn diff_range(
+        &mut self,
+        before: &[u32],
+        after: &[u32],
+        removed: &mut [bool],
+        added: &mut [bool],
+        mut a_start: usize,
+        mut a_end: usize,
+        mut b_start: usize,
+        mut b_end: usize,
+    ) {
+        loop {
+            while a_start < a_end && b_start < b_end && before[a_start] == after[b_start] {
+                a_start += 1;
+                b_start += 1;
+            }
+            while a_start < a_end && b_start < b_end && before[a_end - 1] == after[b_end - 1] {
+                a_end -= 1;
+                b_end -= 1;
+            }
+
+            if a_start == a_end {
+                let mut j = b_start;
+                while j < b_end {
+                    added[j] = true;
+                    j += 1;
+                }
+                return;
+            }
+            if b_start == b_end {
+                let mut i = a_start;
+                while i < a_end {
+                    removed[i] = true;
+                    i += 1;
+                }
+                return;
+            }
+
+            // Build occurrence histogram and position chains for
+            // `before[a_start..a_end]`. Iterating backwards keeps
+            // each token's chain in ascending index order.
+            let base_a = self.base_a;
+            let mut i = a_end;
+            while i > a_start {
+                i -= 1;
+                let tok = before[i] as usize;
+                let c = self.count[tok];
+                if c < MAX_OCCURRENCES {
+                    self.next[i - base_a] = self.head[tok];
+                    self.head[tok] = (i as u32) + 1;
+                    self.count[tok] = c + 1;
+                } else {
+                    self.count[tok] = MAX_OCCURRENCES + 1;
+                }
+            }
+
+            // Find the lowest-occurrence common token and longest matching run
+            // around it. Break exact (rarity, length) ties toward the midpoint
+            // to keep divide-and-conquer recursion balanced.
+            let mut best_occ: u32 = MAX_OCCURRENCES + 1;
+            let mut best_len: usize = 0;
+            let mut best_a: usize = 0;
+            let mut best_b: usize = 0;
+            let mut best_dist: usize = usize::MAX;
+            let b_mid = b_start + (b_end - b_start) / 2;
+            let mut has_common = false;
+
+            let mut b_pos = b_start;
+            while b_pos < b_end {
+                let tok = after[b_pos] as usize;
+                let occ = self.count[tok];
+                if occ == 0 {
+                    b_pos += 1;
+                    continue;
+                }
+                has_common = true;
+                if occ > best_occ || occ > MAX_OCCURRENCES {
+                    b_pos += 1;
+                    continue;
+                }
+
+                let mut next_b = b_pos + 1;
+                let mut cur = self.head[tok];
+                while cur != 0 {
+                    let a_idx = (cur - 1) as usize;
+
+                    let mut a0 = a_idx;
+                    let mut b0 = b_pos;
+                    let mut min_occ = occ;
+                    while a0 > a_start && b0 > b_start && before[a0 - 1] == after[b0 - 1] {
+                        a0 -= 1;
+                        b0 -= 1;
+                        let c = self.count[before[a0] as usize];
+                        if c < min_occ {
+                            min_occ = c;
+                        }
+                    }
+
+                    let mut a1 = a_idx + 1;
+                    let mut b1 = b_pos + 1;
+                    while a1 < a_end && b1 < b_end && before[a1] == after[b1] {
+                        let c = self.count[before[a1] as usize];
+                        if c < min_occ {
+                            min_occ = c;
+                        }
+                        a1 += 1;
+                        b1 += 1;
+                    }
+
+                    if b1 > next_b {
+                        next_b = b1;
+                    }
+
+                    let len = a1 - a0;
+                    let center = b0 + len / 2;
+                    let dist = if center >= b_mid {
+                        center - b_mid
+                    } else {
+                        b_mid - center
+                    };
+                    if best_len == 0
+                        || min_occ < best_occ
+                        || (min_occ == best_occ
+                            && (len > best_len || (len == best_len && dist < best_dist)))
+                    {
+                        best_a = a0;
+                        best_b = b0;
+                        best_len = len;
+                        best_occ = min_occ;
+                        best_dist = dist;
+                    }
+
+                    cur = self.next[a_idx - base_a];
+                    while cur != 0 && ((cur - 1) as usize) < a1 {
+                        cur = self.next[((cur - 1) as usize) - base_a];
+                    }
+                }
+                b_pos = next_b;
+            }
+
+            // Reset only the touched histogram buckets in O(a_end - a_start).
+            let mut k = a_start;
+            while k < a_end {
+                let tok = before[k] as usize;
+                self.head[tok] = 0;
+                self.count[tok] = 0;
+                k += 1;
+            }
+
+            if !has_common {
+                let mut ai = a_start;
+                while ai < a_end {
+                    removed[ai] = true;
+                    ai += 1;
+                }
+                let mut bi = b_start;
+                while bi < b_end {
+                    added[bi] = true;
+                    bi += 1;
+                }
+                return;
+            }
+
+            if best_len == 0 {
+                // Common tokens exist, but all occurred more than
+                // MAX_OCCURRENCES times.
+                myers::diff_range(
+                    before,
+                    after,
+                    removed,
+                    added,
+                    a_start,
+                    a_end,
+                    b_start,
+                    b_end,
+                    &mut self.myers,
+                );
+                return;
+            }
+
+            let left_a_end = best_a;
+            let left_b_end = best_b;
+            let right_a_start = best_a + best_len;
+            let right_b_start = best_b + best_len;
+
+            let left_size = (left_a_end - a_start) + (left_b_end - b_start);
+            let right_size = (a_end - right_a_start) + (b_end - right_b_start);
+
+            if left_size <= right_size {
+                if left_size > 0 {
+                    self.diff_range(
+                        before, after, removed, added, a_start, left_a_end, b_start, left_b_end,
+                    );
+                }
+                a_start = right_a_start;
+                b_start = right_b_start;
+            } else {
+                if right_size > 0 {
+                    self.diff_range(
+                        before,
+                        after,
+                        removed,
+                        added,
+                        right_a_start,
+                        a_end,
+                        right_b_start,
+                        b_end,
+                    );
+                }
+                a_end = left_a_end;
+                b_end = left_b_end;
+            }
+        }
+    }
+}
+
+/// Runs Histogram diff on `before` and `after` with dense token IDs in
+/// `0..num_tokens`.
+pub(crate) fn diff(
+    before: &[u32],
+    after: &[u32],
+    num_tokens: usize,
+    removed: &mut [bool],
+    added: &mut [bool],
+) {
+    // Strip common prefix and suffix before allocating any histogram buffers.
+    let mut a_start = 0;
+    let mut a_end = before.len();
+    let mut b_start = 0;
+    let mut b_end = after.len();
+
+    while a_start < a_end && b_start < b_end && before[a_start] == after[b_start] {
+        a_start += 1;
+        b_start += 1;
+    }
+    while a_start < a_end && b_start < b_end && before[a_end - 1] == after[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+
+    if a_start == a_end {
+        let mut j = b_start;
+        while j < b_end {
+            added[j] = true;
+            j += 1;
+        }
+        return;
+    }
+    if b_start == b_end {
+        let mut i = a_start;
+        while i < a_end {
+            removed[i] = true;
+            i += 1;
+        }
+        return;
+    }
+
+    let mut state = HistogramState::new(num_tokens, a_end - a_start, a_start);
+    state.diff_range(
+        before, after, removed, added, a_start, a_end, b_start, b_end,
+    );
+}
