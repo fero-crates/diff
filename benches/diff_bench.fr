@@ -9,7 +9,8 @@ fn generate_source_pair(num_lines: usize) -> (String, String) {
     let mut line_no = 0;
     let mut fn_id = 0;
     while line_no < num_lines {
-        let header = format!("pub fn process_record_{}(input: &Record, flags: u32) -> usize {{\n", fn_id);
+        let header =
+            format!("pub fn process_record_{}(input: &Record, flags: u32) -> usize {{\n", fn_id);
         let body1 = format!("    let mut total = input.base_value + {};\n", fn_id);
         let body2 = "    if (flags & 1) != 0 {\n";
         let body3 = format!("        total += compute_weight_{}(input);\n", fn_id % 17);
@@ -32,7 +33,9 @@ fn generate_source_pair(num_lines: usize) -> (String, String) {
         } else if mode == 7 {
             // Modify body lines inside this function.
             after.push_str(header.as_str());
-            after.push_str(format!("    let mut total = input.base_value + {} + 1;\n", fn_id).as_str());
+            after.push_str(
+                format!("    let mut total = input.base_value + {} + 1;\n", fn_id).as_str(),
+            );
             after.push_str(body2);
             after.push_str(body3.as_str());
             after.push_str("        total ^= flags as usize;\n");

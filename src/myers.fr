@@ -187,6 +187,7 @@ fn find_middle_snake(
 /// Runs linear-space Myers diff on `before[a_start..a_end]` vs
 /// `after[b_start..b_end]`, setting `removed` and `added` flags for changed
 /// positions.
+#[allow(too_many_arguments)]
 pub(crate) fn diff_range(
     before: &[u32],
     after: &[u32],

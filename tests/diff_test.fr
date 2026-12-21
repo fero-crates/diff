@@ -367,7 +367,8 @@ fn indent_heuristic_aligns_inserted_function_cleanly() {
 
 #[test]
 fn indent_heuristic_aligns_if_block_without_blank_lines() {
-    let before = "fn foo() {\n    if a {\n        x();\n    }\n    if c {\n        z();\n    }\n}\n";
+    let before =
+        "fn foo() {\n    if a {\n        x();\n    }\n    if c {\n        z();\n    }\n}\n";
     let after = "fn foo() {\n    if a {\n        x();\n    }\n    if b {\n        y();\n    }\n    if c {\n        z();\n    }\n}\n";
     let d = Diff::diff_lines(before, after);
     let hunks = d.hunks();
@@ -487,8 +488,8 @@ fn randomized_property_test_both_algorithms_and_myers_optimality() {
         rng
     };
 
-    // 1. 250 random cases across varied lengths & alphabet sizes, including
-    //    exact edit-distance optimality check for Myers on small sequences.
+    // 1. 250 random cases across varied lengths & alphabet sizes, including exact edit-distance
+    //    optimality check for Myers on small sequences.
     let mut trial = 0;
     while trial < 250 {
         let alphabet: u32 = match trial % 5 {

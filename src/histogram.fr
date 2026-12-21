@@ -48,6 +48,7 @@ impl HistogramState {
         }
     }
 
+    #[allow(too_many_arguments)]
     fn diff_range(
         &mut self,
         before: &[u32],

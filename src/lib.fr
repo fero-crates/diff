@@ -3,14 +3,13 @@
 //! `diff` implements two production diff algorithms over interned token
 //! sequences (inspired by Git's `xdiff` and `imara-diff`):
 //!
-//! - [`Algorithm::Histogram`] (default): builds an occurrence-count histogram
-//!   to anchor matches on rare/unique lines (such as function signatures)
-//!   rather than ubiquitous syntax lines (`}`, blank lines), producing
-//!   significantly more readable source-code diffs. Falls back cleanly to
+//! - [`Algorithm::Histogram`] (default): builds an occurrence-count histogram to anchor matches on
+//!   rare/unique lines (such as function signatures) rather than ubiquitous syntax lines (`}`,
+//!   blank lines), producing significantly more readable source-code diffs. Falls back cleanly to
 //!   linear-space Myers when no low-occurrence match exists.
-//! - [`Algorithm::Myers`]: classic linear-space divide-and-conquer
-//!   Hirschberg/Myers algorithm (`O((N + M) D)` time, `O(N + M)` memory) that
-//!   never runs out of memory even on large, dissimilar inputs.
+//! - [`Algorithm::Myers`]: classic linear-space divide-and-conquer Hirschberg/Myers algorithm
+//!   (`O((N + M) D)` time, `O(N + M)` memory) that never runs out of memory even on large,
+//!   dissimilar inputs.
 //!
 //! Both algorithms strip common prefixes and suffixes before diffing and apply
 //! hunk compaction and boundary sliding (plus a git-style indentation heuristic
@@ -69,6 +68,8 @@
 //! assert_eq!(d2.count_additions(), 1);
 //! ```
 
+#![deny(missing_docs)]
+
 mod histogram;
 mod intern;
 mod myers;
@@ -105,8 +106,7 @@ impl Default for Algorithm {
 /// A contiguous changed region pairing a `before` index range with an `after`
 /// index range.
 ///
-/// - If `before` is empty and `after` is non-empty, the hunk is a pure
-///   insertion.
+/// - If `before` is empty and `after` is non-empty, the hunk is a pure insertion.
 /// - If `before` is non-empty and `after` is empty, the hunk is a pure removal.
 /// - If both are non-empty, the hunk is a modification (replacement).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,16 +146,30 @@ impl Hunk {
 pub enum DiffOp {
     /// Identical tokens covering `old` in `before` and `new` in `after`.
     Equal {
+        /// Range of matching token indices in `before`.
         old: Range<usize>,
+        /// Range of matching token indices in `after`.
         new: Range<usize>,
     },
     /// Tokens removed from `old` in `before` at position `new_pos` in `after`.
-    Delete { old: Range<usize>, new_pos: usize },
+    Delete {
+        /// Range of removed token indices in `before`.
+        old: Range<usize>,
+        /// Insertion point in `after` where the deletion occurs.
+        new_pos: usize,
+    },
     /// Tokens inserted at position `old_pos` in `before` covering `new` in `after`.
-    Insert { old_pos: usize, new: Range<usize> },
+    Insert {
+        /// Position in `before` where tokens are inserted.
+        old_pos: usize,
+        /// Range of inserted token indices in `after`.
+        new: Range<usize>,
+    },
     /// Tokens in `old` replaced by tokens in `new`.
     Replace {
+        /// Range of replaced token indices in `before`.
         old: Range<usize>,
+        /// Range of replacement token indices in `after`.
         new: Range<usize>,
     },
 }
