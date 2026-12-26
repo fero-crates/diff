@@ -165,6 +165,10 @@ impl<T> Interner<T> {
     }
 
     /// Resolves a token ID back to its original token value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id as usize >= self.len()`.
     #[inline]
     pub fn get(&self, id: u32) -> &T {
         &self.tokens[id as usize]
@@ -204,9 +208,17 @@ impl<T: Hash + Eq> Interner<T> {
     /// Interns `token`, returning its dense `u32` token ID.
     ///
     /// If an equal token was already interned, its existing ID is returned.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct interned tokens would exceed
+    /// `u32::MAX`.
     #[inline]
     pub fn intern(&mut self, token: T) -> u32 {
-        if self.buckets.is_empty() || (self.tokens.len() + 1) * 4 > self.buckets.len() * 3 {
+        if self.buckets.is_empty()
+            || self.tokens.len().saturating_add(1).saturating_mul(4)
+                > self.buckets.len().saturating_mul(3)
+        {
             self.grow();
         }
         let h = hash_token(&token);
@@ -215,6 +227,10 @@ impl<T: Hash + Eq> Interner<T> {
         loop {
             let existing = self.buckets[slot];
             if existing == EMPTY_BUCKET {
+                assert!(
+                    self.tokens.len() < EMPTY_BUCKET as usize,
+                    "Interner capacity exceeded (maximum u32::MAX distinct tokens)"
+                );
                 let id = self.tokens.len() as u32;
                 self.tokens.push(token);
                 self.hashes.push(h);
@@ -275,6 +291,10 @@ impl<T> InternedInput<T> {
     }
 
     /// Resolves a token ID back to its original token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id as usize >= self.num_tokens()`.
     #[inline]
     pub fn token(&self, id: u32) -> &T {
         self.interner.get(id)

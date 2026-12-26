@@ -1,0 +1,42 @@
+//! Unified diff example comparing Histogram and Myers algorithms on source
+//! code edits.
+
+use diff::{Algorithm, Diff, DiffOp};
+
+fn main() {
+    let before = "fn removed_one() {\n    let a = 1;\n}\n\nfn keep() {\n    let stable = 42;\n}\n\nfn removed_two() {\n    let b = 2;\n}\n";
+
+    let after = "fn added_one() {\n    let x = 10;\n}\n\nfn keep() {\n    let stable = 42;\n}\n\nfn added_two() {\n    let y = 20;\n}\n";
+
+    for (label, alg) in [
+        ("Histogram (default)", Algorithm::Histogram),
+        ("Myers (linear-space)", Algorithm::Myers),
+    ] {
+        let d = Diff::diff_lines_with(alg, before, after);
+        println!(
+            "=== {} (-{} / +{}, {} hunks) ===",
+            label,
+            d.count_removals(),
+            d.count_additions(),
+            d.hunks().len()
+        );
+        print!("{}", d.unified_diff(before, after, 1));
+        for op in d.ops() {
+            match op {
+                DiffOp::Equal { old, new } => {
+                    println!("  equal   before={:?} after={:?}", old, new);
+                }
+                DiffOp::Delete { old, .. } => {
+                    println!("  delete  before={:?}", old);
+                }
+                DiffOp::Insert { new, .. } => {
+                    println!("  insert  after={:?}", new);
+                }
+                DiffOp::Replace { old, new } => {
+                    println!("  replace before={:?} -> after={:?}", old, new);
+                }
+            }
+        }
+        println!();
+    }
+}

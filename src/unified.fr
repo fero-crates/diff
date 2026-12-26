@@ -33,17 +33,34 @@ fn push_range_header(out: &mut String, start_zero_based: usize, count: usize) {
     }
 }
 
+fn split_lines_info(s: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    if s.is_empty() {
+        return out;
+    }
+    for seg in s.split_inclusive('\n') {
+        if let Some(rest) = seg.strip_suffix('\n') {
+            let line = rest.strip_suffix('\r').unwrap_or(rest);
+            out.push((line, true));
+        } else {
+            out.push((seg, false));
+        }
+    }
+    out
+}
+
 /// Formats `hunks` against `before` and `after` in unified diff format with
 /// `context` unchanged lines around each changed hunk.
 ///
-/// Returns an empty string when there are no differences.
+/// Emits `\ No newline at end of file` markers when a final line lacks a
+/// trailing newline. Returns an empty string when there are no differences.
 pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context: usize) -> String {
     if hunks.is_empty() {
         return String::new();
     }
 
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
+    let before_lines = split_lines_info(before);
+    let after_lines = split_lines_info(after);
     let before_len = before_lines.len();
     let after_len = after_lines.len();
     let merge_gap = context.saturating_mul(2);
@@ -88,9 +105,13 @@ pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context:
         let mut i = b_start;
         let first_b = first.before.start.min(before_len);
         while i < first_b {
+            let j = a_start + (i - b_start);
             out.push(' ');
-            out.push_str(before_lines[i]);
+            out.push_str(before_lines[i].0);
             out.push('\n');
+            if !before_lines[i].1 && j < after_len && !after_lines[j].1 {
+                out.push_str("\\ No newline at end of file\n");
+            }
             i += 1;
         }
 
@@ -98,12 +119,18 @@ pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context:
         let mut h_idx = g_start;
         while h_idx <= g_end {
             if h_idx > g_start {
-                let mut eq = hunks[h_idx - 1].before.end.min(before_len);
+                let eq_b_start = hunks[h_idx - 1].before.end.min(before_len);
+                let eq_a_start = hunks[h_idx - 1].after.end.min(after_len);
                 let eq_end = hunks[h_idx].before.start.min(before_len);
+                let mut eq = eq_b_start;
                 while eq < eq_end {
+                    let eq_a = eq_a_start + (eq - eq_b_start);
                     out.push(' ');
-                    out.push_str(before_lines[eq]);
+                    out.push_str(before_lines[eq].0);
                     out.push('\n');
+                    if !before_lines[eq].1 && eq_a < after_len && !after_lines[eq_a].1 {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
                     eq += 1;
                 }
             }
@@ -113,8 +140,11 @@ pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context:
             let bi_end = h.before.end.min(before_len);
             while bi < bi_end {
                 out.push('-');
-                out.push_str(before_lines[bi]);
+                out.push_str(before_lines[bi].0);
                 out.push('\n');
+                if !before_lines[bi].1 {
+                    out.push_str("\\ No newline at end of file\n");
+                }
                 bi += 1;
             }
 
@@ -122,8 +152,11 @@ pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context:
             let ai_end = h.after.end.min(after_len);
             while ai < ai_end {
                 out.push('+');
-                out.push_str(after_lines[ai]);
+                out.push_str(after_lines[ai].0);
                 out.push('\n');
+                if !after_lines[ai].1 {
+                    out.push_str("\\ No newline at end of file\n");
+                }
                 ai += 1;
             }
 
@@ -131,11 +164,17 @@ pub(crate) fn format_unified(hunks: &[Hunk], before: &str, after: &str, context:
         }
 
         // Trailing context lines.
-        let mut tail = last.before.end.min(before_len);
+        let tail_b_start = last.before.end.min(before_len);
+        let tail_a_start = last.after.end.min(after_len);
+        let mut tail = tail_b_start;
         while tail < b_end {
+            let tail_a = tail_a_start + (tail - tail_b_start);
             out.push(' ');
-            out.push_str(before_lines[tail]);
+            out.push_str(before_lines[tail].0);
             out.push('\n');
+            if !before_lines[tail].1 && tail_a < after_len && !after_lines[tail_a].1 {
+                out.push_str("\\ No newline at end of file\n");
+            }
             tail += 1;
         }
 

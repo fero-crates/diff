@@ -433,6 +433,36 @@ fn unified_diff_formatting() {
 }
 
 #[test]
+fn unified_diff_no_trailing_newline_markers() {
+    // Line-ending-sensitive diff via `split_inclusive('\n')`: adding a trailing newline.
+    let before = "a\nb";
+    let after = "a\nb\n";
+    let input = InternedInput::new(before.split_inclusive('\n'), after.split_inclusive('\n'));
+    let d = Diff::compute(Algorithm::Histogram, &input);
+    assert_eq!(
+        d.unified_diff(before, after, 3),
+        "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"
+    );
+
+    // Removing a trailing newline.
+    let input_rev = InternedInput::new(after.split_inclusive('\n'), before.split_inclusive('\n'));
+    let d_rev = Diff::compute(Algorithm::Histogram, &input_rev);
+    assert_eq!(
+        d_rev.unified_diff(after, before, 3),
+        "@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n"
+    );
+
+    // Shared trailing context line without trailing newline on both sides.
+    let b_shared = "a\nb";
+    let a_shared = "x\nb";
+    let d_shared = Diff::diff_lines(b_shared, a_shared);
+    assert_eq!(
+        d_shared.unified_diff(b_shared, a_shared, 3),
+        "@@ -1,2 +1,2 @@\n-a\n+x\n b\n\\ No newline at end of file\n"
+    );
+}
+
+#[test]
 fn interned_input_reuse_and_custom_tokens() {
     let mut input: InternedInput<&str> = InternedInput::empty();
     input.update_before("the quick brown fox".split_whitespace());

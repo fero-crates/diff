@@ -8,7 +8,7 @@
 //! subranges. When all common tokens exceed [`MAX_OCCURRENCES`], falls back
 //! cleanly to linear-space Myers diff.
 
-use crate::myers::{self, MyersScratch};
+use crate::myers::{self, DiffBufs, MyersScratch};
 
 /// Occurrence threshold matching git's `MAX_CHAIN_LEN` (64).
 /// Tokens occurring more than this many times in a subrange are skipped as
@@ -48,24 +48,24 @@ impl HistogramState {
         }
     }
 
-    #[allow(too_many_arguments)]
     fn diff_range(
         &mut self,
-        before: &[u32],
-        after: &[u32],
-        removed: &mut [bool],
-        added: &mut [bool],
+        bufs: &mut DiffBufs,
         mut a_start: usize,
         mut a_end: usize,
         mut b_start: usize,
         mut b_end: usize,
     ) {
         loop {
-            while a_start < a_end && b_start < b_end && before[a_start] == after[b_start] {
+            while a_start < a_end && b_start < b_end && bufs.before[a_start] == bufs.after[b_start]
+            {
                 a_start += 1;
                 b_start += 1;
             }
-            while a_start < a_end && b_start < b_end && before[a_end - 1] == after[b_end - 1] {
+            while a_start < a_end
+                && b_start < b_end
+                && bufs.before[a_end - 1] == bufs.after[b_end - 1]
+            {
                 a_end -= 1;
                 b_end -= 1;
             }
@@ -73,7 +73,7 @@ impl HistogramState {
             if a_start == a_end {
                 let mut j = b_start;
                 while j < b_end {
-                    added[j] = true;
+                    bufs.added[j] = true;
                     j += 1;
                 }
                 return;
@@ -81,7 +81,7 @@ impl HistogramState {
             if b_start == b_end {
                 let mut i = a_start;
                 while i < a_end {
-                    removed[i] = true;
+                    bufs.removed[i] = true;
                     i += 1;
                 }
                 return;
@@ -94,7 +94,7 @@ impl HistogramState {
             let mut i = a_end;
             while i > a_start {
                 i -= 1;
-                let tok = before[i] as usize;
+                let tok = bufs.before[i] as usize;
                 let c = self.count[tok];
                 if c < MAX_OCCURRENCES {
                     self.next[i - base_a] = self.head[tok];
@@ -118,7 +118,7 @@ impl HistogramState {
 
             let mut b_pos = b_start;
             while b_pos < b_end {
-                let tok = after[b_pos] as usize;
+                let tok = bufs.after[b_pos] as usize;
                 let occ = self.count[tok];
                 if occ == 0 {
                     b_pos += 1;
@@ -138,10 +138,11 @@ impl HistogramState {
                     let mut a0 = a_idx;
                     let mut b0 = b_pos;
                     let mut min_occ = occ;
-                    while a0 > a_start && b0 > b_start && before[a0 - 1] == after[b0 - 1] {
+                    while a0 > a_start && b0 > b_start && bufs.before[a0 - 1] == bufs.after[b0 - 1]
+                    {
                         a0 -= 1;
                         b0 -= 1;
-                        let c = self.count[before[a0] as usize];
+                        let c = self.count[bufs.before[a0] as usize];
                         if c < min_occ {
                             min_occ = c;
                         }
@@ -149,8 +150,8 @@ impl HistogramState {
 
                     let mut a1 = a_idx + 1;
                     let mut b1 = b_pos + 1;
-                    while a1 < a_end && b1 < b_end && before[a1] == after[b1] {
-                        let c = self.count[before[a1] as usize];
+                    while a1 < a_end && b1 < b_end && bufs.before[a1] == bufs.after[b1] {
+                        let c = self.count[bufs.before[a1] as usize];
                         if c < min_occ {
                             min_occ = c;
                         }
@@ -192,7 +193,7 @@ impl HistogramState {
             // Reset only the touched histogram buckets in O(a_end - a_start).
             let mut k = a_start;
             while k < a_end {
-                let tok = before[k] as usize;
+                let tok = bufs.before[k] as usize;
                 self.head[tok] = 0;
                 self.count[tok] = 0;
                 k += 1;
@@ -201,12 +202,12 @@ impl HistogramState {
             if !has_common {
                 let mut ai = a_start;
                 while ai < a_end {
-                    removed[ai] = true;
+                    bufs.removed[ai] = true;
                     ai += 1;
                 }
                 let mut bi = b_start;
                 while bi < b_end {
-                    added[bi] = true;
+                    bufs.added[bi] = true;
                     bi += 1;
                 }
                 return;
@@ -215,17 +216,7 @@ impl HistogramState {
             if best_len == 0 {
                 // Common tokens exist, but all occurred more than
                 // MAX_OCCURRENCES times.
-                myers::diff_range(
-                    before,
-                    after,
-                    removed,
-                    added,
-                    a_start,
-                    a_end,
-                    b_start,
-                    b_end,
-                    &mut self.myers,
-                );
+                myers::diff_range(bufs, a_start, a_end, b_start, b_end, &mut self.myers);
                 return;
             }
 
@@ -239,24 +230,13 @@ impl HistogramState {
 
             if left_size <= right_size {
                 if left_size > 0 {
-                    self.diff_range(
-                        before, after, removed, added, a_start, left_a_end, b_start, left_b_end,
-                    );
+                    self.diff_range(bufs, a_start, left_a_end, b_start, left_b_end);
                 }
                 a_start = right_a_start;
                 b_start = right_b_start;
             } else {
                 if right_size > 0 {
-                    self.diff_range(
-                        before,
-                        after,
-                        removed,
-                        added,
-                        right_a_start,
-                        a_end,
-                        right_b_start,
-                        b_end,
-                    );
+                    self.diff_range(bufs, right_a_start, a_end, right_b_start, b_end);
                 }
                 a_end = left_a_end;
                 b_end = left_b_end;
@@ -307,7 +287,11 @@ pub(crate) fn diff(
     }
 
     let mut state = HistogramState::new(num_tokens, a_end - a_start, a_start);
-    state.diff_range(
-        before, after, removed, added, a_start, a_end, b_start, b_end,
-    );
+    let mut bufs = DiffBufs {
+        before,
+        after,
+        removed,
+        added,
+    };
+    state.diff_range(&mut bufs, a_start, a_end, b_start, b_end);
 }
